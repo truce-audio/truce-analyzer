@@ -1,3 +1,4 @@
+mod clock;
 mod core;
 mod registry;
 mod shmem;
@@ -13,10 +14,11 @@ use truce::prelude64m::*;
 use truce_core::cast::{discrete_norm, len_u32};
 use truce_egui::EguiEditor;
 
+use crate::clock::{CLOCKS, HopClock};
 use crate::core::{
     AnalyzerCore, DB_FLOOR, DB_GRID, FREQ_GRID, FREQ_MAX, FREQ_MIN, MODE_BOTH, MODE_DIFF,
     MODE_LEFT, MODE_RIGHT, MODE_SUM, SpectrumData, cqt_center_frequencies, db_to_y, format_freq,
-    freq_to_x, x_to_freq,
+    freq_to_x, hop_tag_from_sample, hop_tag_to_sample, x_to_freq,
 };
 use crate::registry::InstanceId;
 use crate::shmem::{FileRegistry, SharedMemoryWriter};
@@ -56,17 +58,23 @@ struct EditorBridge {
     instance_id: InstanceId,
 }
 
+/// Neither parameter is chunked: truce would otherwise split a host block
+/// at every automation point, and a call that is only part of a host block
+/// can't tell where in the block it sits, which the stopped-transport hop
+/// grid needs (see `crate::clock`). Gain is smoothed anyway, and the
+/// channel mode only matters per analysis frame.
 #[derive(Params)]
 pub struct TruceAnalyzerParams {
     #[param(
         name = "Gain",
         range = "linear(-60, 6)",
         unit = "dB",
-        smooth = "exp(5)"
+        smooth = "exp(5)",
+        chunk = false
     )]
     pub gain: FloatParam,
 
-    #[param(name = "Channel")]
+    #[param(name = "Channel", chunk = false)]
     pub channel: EnumParam<ChannelMode>,
 
     /// Shared editor bridge. `#[skip]` = not a parameter: the plugin
@@ -110,10 +118,15 @@ pub struct AnalyzerShared {
     instance_id: InstanceId,
 }
 
-/// Stereo ring capacity. 32768 frames is ~170 ms at 192 kHz and >700 ms
-/// at 44.1 kHz - more than any realistic scheduling gap for the analysis
-/// thread, with drop-on-full as the safety net if it stalls.
+/// Tap ring capacity, in frames (left, right and hop tag each). 32768
+/// frames is ~170 ms at 192 kHz and >700 ms at 44.1 kHz - more than any
+/// realistic scheduling gap for the analysis thread, with drop-on-full as
+/// the safety net if it stalls.
 const TAP_CAPACITY_FRAMES: usize = 32 * 1024;
+
+/// Tap frame layout: left, right, and the hop tag of that sample (0
+/// unless it closes a hop; see [`crate::clock`]).
+const TAP_CHANNELS: usize = 3;
 
 impl Default for AnalyzerShared {
     fn default() -> Self {
@@ -121,6 +134,7 @@ impl Default for AnalyzerShared {
         let spectrum = Arc::new(SpectrumData::new(freqs));
         let instance_id = registry::register(None, spectrum.clone());
         let instance_name = registry::name_of(instance_id).unwrap_or_default();
+        CLOCKS.claim(instance_id.0);
         let mut core = AnalyzerCore::new(spectrum.clone());
         if let Some(shmem) =
             SharedMemoryWriter::create(instance_id.0, &instance_name, spectrum.num_bins())
@@ -130,7 +144,7 @@ impl Default for AnalyzerShared {
         let mut file_reg = FileRegistry::load();
         file_reg.add(instance_id.0, &instance_name);
 
-        let tap = Arc::new(AudioTap::new(TAP_CAPACITY_FRAMES, 2));
+        let tap = Arc::new(AudioTap::new(TAP_CAPACITY_FRAMES, TAP_CHANNELS));
         let reset = Arc::new(AnalyzerReset::default());
         let reset_worker = Arc::clone(&reset);
         let mut applied_version = 0;
@@ -147,8 +161,8 @@ impl Default for AnalyzerShared {
                     core.reset(sr);
                 }
             }
-            for &[left, right] in chunk.as_chunks::<2>().0 {
-                core.process_stereo(left, right);
+            for &[left, right, hop] in chunk.as_chunks::<TAP_CHANNELS>().0 {
+                core.process_frame(left, right, hop_tag_from_sample(hop));
             }
         });
 
@@ -165,6 +179,7 @@ impl Default for AnalyzerShared {
 impl Drop for AnalyzerShared {
     fn drop(&mut self) {
         registry::deregister(self.instance_id);
+        CLOCKS.release(self.instance_id.0);
         let mut file_reg = FileRegistry::load();
         file_reg.remove(self.instance_id.0);
     }
@@ -183,9 +198,12 @@ use TruceAnalyzerParamsParamId as P;
 pub struct TruceAnalyzer;
 
 pub struct TruceAnalyzerDsp {
-    /// Scratch for one process block's worth of interleaved stereo,
-    /// pre-sized in `reset()` so `AudioTap::push_frames` never allocates.
+    /// Scratch for one process block's worth of tap frames (left, right,
+    /// hop tag), pre-sized in `reset()` so `AudioTap::push_frames` never
+    /// allocates.
     scratch: Vec<f32>,
+    /// Where this instance's hops fall; see [`HopClock`].
+    clock: HopClock,
     /// This instance's registry id, copied from `params.worker` in
     /// `init`. `load_state` uses it to rename the registry entry.
     instance_id: InstanceId,
@@ -199,6 +217,7 @@ impl Default for TruceAnalyzerDsp {
         // but the analyzer overrides `init`, which is what actually runs.
         Self {
             scratch: Vec::new(),
+            clock: HopClock::default(),
             instance_id: InstanceId(0),
             state: PersistentState::default(),
         }
@@ -219,6 +238,7 @@ impl PluginLogic for TruceAnalyzer {
         });
         TruceAnalyzerDsp {
             scratch: Vec::new(),
+            clock: HopClock::default(),
             instance_id: shared.instance_id,
             state: PersistentState {
                 instance_name: registry::name_of(shared.instance_id).unwrap_or_default(),
@@ -231,11 +251,11 @@ impl PluginLogic for TruceAnalyzer {
         // The shell sets the params sample rate + snaps smoothers before
         // this runs, so we only handle plugin-owned DSP state here.
         //
-        // Size the push scratch to one block of interleaved stereo so the
-        // whole block pushes into the tap in one `push_frames` call.
-        let bs = config.max_block_size;
-        if state.scratch.capacity() < bs * 2 {
-            state.scratch = Vec::with_capacity(bs * 2);
+        // Size the push scratch to one block of tap frames so the whole
+        // block pushes into the tap in one `push_frames` call.
+        let len = config.max_block_size * TAP_CHANNELS;
+        if state.scratch.capacity() < len {
+            state.scratch = Vec::with_capacity(len);
         }
         // Hand the new sample rate to the analysis thread; it resets the
         // CQT on its next drain (the core lives in that thread).
@@ -251,7 +271,7 @@ impl PluginLogic for TruceAnalyzer {
         params: &Self::Params,
         buffer: &mut AudioBuffer,
         _events: &EventList,
-        _context: &mut ProcessContext,
+        context: &mut ProcessContext,
     ) -> ProcessStatus {
         let channels = buffer.channels();
         if channels == 0 {
@@ -268,8 +288,17 @@ impl PluginLogic for TruceAnalyzer {
         };
         shared.spectrum.set_mode(mode);
 
+        let num_samples = buffer.num_samples();
+        // While the transport plays, the host timeline is the hop grid
+        // every instance shares; stopped, they follow a leader.
+        let transport = context.transport;
+        let timeline = transport.playing.then_some(transport.position_samples);
+        state
+            .clock
+            .sync(&CLOCKS, shared.instance_id.0, num_samples as u64, timeline);
+
         state.scratch.clear();
-        for i in 0..buffer.num_samples() {
+        for i in 0..num_samples {
             // `.read()` returns `f64` under `prelude64m` - the gain
             // multiply runs in `f64`, then narrows once when we write
             // back into the `f32` host buffer.
@@ -290,22 +319,24 @@ impl PluginLogic for TruceAnalyzer {
                 right = left;
             }
 
-            // `scratch` was sized to `bs * 2` in reset, so the push here
-            // never reallocates under normal host block sizes. If a host
-            // exceeds the last-reset block size we flush early (the tap's
-            // push is wait-free) rather than allocate.
-            if state.scratch.len() + 2 > state.scratch.capacity() {
+            // `scratch` was sized to one block of tap frames in reset, so
+            // the push here never reallocates under normal host block
+            // sizes. If a host exceeds the last-reset block size we flush
+            // early (the tap's push is wait-free) rather than allocate.
+            if state.scratch.len() + TAP_CHANNELS > state.scratch.capacity() {
                 shared.tap.push_frames(&state.scratch);
                 state.scratch.clear();
             }
             state.scratch.push(left);
             state.scratch.push(right);
+            state.scratch.push(hop_tag_to_sample(state.clock.tick()));
         }
         if !state.scratch.is_empty() {
             // `push_frames` unparks the analysis thread, so a separate
             // wake is unnecessary.
             shared.tap.push_frames(&state.scratch);
         }
+        CLOCKS.publish(shared.instance_id.0, state.clock.aligned());
         ProcessStatus::Normal
     }
 
@@ -1077,10 +1108,11 @@ mod tests {
     use truce_test::{InputSource, driver};
 
     use super::*;
-    use crate::core::{AnalyzerCore, SpectrumData, cqt_center_frequencies};
+    use crate::core::{AnalyzerCore, HOP_SIZE, SpectrumData, cqt_center_frequencies, hop_tag};
 
     #[test]
     fn builds_and_runs() {
+        let _clocks = clock_lock();
         let result = driver!(Plugin)
             .duration(Duration::from_millis(50))
             .input(InputSource::Constant(0.5))
@@ -1092,6 +1124,7 @@ mod tests {
     /// thread. Meaningful under `--features rt-paranoid`; vacuous otherwise.
     #[test]
     fn process_is_realtime_clean() {
+        let _clocks = clock_lock();
         truce_test::assert_realtime_clean(|| {
             driver!(Plugin)
                 .duration(Duration::from_millis(50))
@@ -1284,7 +1317,7 @@ mod tests {
             let white = xorshift(&mut rng);
             let pink = (running_sum + white) / (rows.len() as f32 + 1.0);
             let sample = pink * 0.5;
-            core.process_stereo(sample, sample);
+            core.process_frame(sample, sample, hop_tag(u64::from(i) + 1));
         }
     }
 
@@ -1329,6 +1362,9 @@ mod tests {
             let eq_db = scoop + high_boost;
             spec_after.write_bin(i, (original + eq_db).clamp(DB_FLOOR, 0.0));
         }
+        // The same hop as the "before" frame it was derived from, as an
+        // aligned follower would tag it.
+        spec_after.set_frame(spec_before.frame());
         spec_after.bump_version();
         let id_after = registry::register(Some("After EQ"), spec_after.clone());
 
@@ -1348,6 +1384,124 @@ mod tests {
 
         registry::deregister(id_before);
         registry::deregister(id_after);
+    }
+
+    #[test]
+    fn hop_tags_survive_a_tap_sample_and_the_clock_wrap() {
+        // A tag rides the tap as an f32 sample: whole numbers up to 2^24
+        // are exact there.
+        for pos in [
+            HOP_SIZE,
+            HOP_SIZE * 0xFF_FFFF,
+            HOP_SIZE * 0x100_0000,
+            u64::MAX - (HOP_SIZE - 1),
+        ] {
+            let tag = hop_tag(pos);
+            assert_ne!(tag, 0, "{pos} closes a hop");
+            assert_eq!(hop_tag_from_sample(hop_tag_to_sample(tag)), tag);
+        }
+        assert_eq!(hop_tag(HOP_SIZE + 1), 0);
+        assert_eq!(hop_tag_from_sample(0.0), 0);
+        // A wrapping clock keeps whole hops: the grid is a power of two.
+        let mut clock = HopClock::default();
+        clock.pos = u64::MAX - 3;
+        let tags: Vec<u32> = (0..8).map(|_| clock.tick()).collect();
+        assert_eq!(tags.iter().filter(|&&t| t != 0).count(), 1);
+    }
+
+    /// Tests that process audio share the plug-in's clocks (and so its
+    /// leader): they run one at a time.
+    fn clock_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// One analyzer instance processed block by block through
+    /// `PluginLogic::process`, as a host's format wrapper calls it.
+    struct Instance {
+        params: TruceAnalyzerParams,
+        state: TruceAnalyzerDsp,
+    }
+
+    impl Instance {
+        fn new() -> Self {
+            let params = TruceAnalyzerParams::default();
+            let state = TruceAnalyzer::init(&params, &InitContext::new(None));
+            Instance { params, state }
+        }
+
+        fn block(&mut self, n: usize, transport: &TransportInfo) {
+            let input = vec![0.25f32; n];
+            let (mut left, mut right) = (vec![0.0f32; n], vec![0.0f32; n]);
+            let inputs: [&[f32]; 2] = [&input, &input];
+            let mut outputs: [&mut [f32]; 2] = [&mut left, &mut right];
+            // SAFETY: the slices are disjoint, `n` long, and outlive the
+            // buffer, which doesn't escape this call.
+            let mut buffer = unsafe { AudioBuffer::from_slices(&inputs, &mut outputs, n) };
+            let events = EventList::growable_with_capacity(0);
+            let mut out_events = EventList::growable_with_capacity(0);
+            let mut context = ProcessContext::new(transport, 44_100.0, n, &mut out_events);
+            TruceAnalyzer::process(
+                &mut self.state,
+                &self.params,
+                &mut buffer,
+                &events,
+                &mut context,
+            );
+        }
+
+        fn aligned(&self) -> u64 {
+            self.state.clock.aligned()
+        }
+    }
+
+    #[test]
+    fn instances_share_one_hop_grid_through_process() {
+        // The wiring in `process`: the transport goes to the clock, the
+        // clock is published to `CLOCKS`, and the leader is followed.
+        let _clocks = clock_lock();
+        let (mut up, mut down) = (Instance::new(), Instance::new());
+        let n = 512;
+        let stopped = TransportInfo::default();
+        // Stopped, downstream after upstream: the leader's grid exactly.
+        for _ in 0..40 {
+            up.block(n, &stopped);
+            down.block(n, &stopped);
+            assert_eq!(down.aligned(), up.aligned());
+        }
+        // Playing, in the other order: both on the timeline.
+        let start = 1_234_567i64;
+        for k in 0..40 {
+            let transport = TransportInfo {
+                playing: true,
+                position_samples: start + k * 512,
+                ..TransportInfo::default()
+            };
+            down.block(n, &transport);
+            up.block(n, &transport);
+            let end = (transport.position_samples + 512).cast_unsigned();
+            assert_eq!((down.aligned(), up.aligned()), (end, end), "block {k}");
+        }
+        // Stopped again, still in that order: the grid the timeline left.
+        for _ in 0..40 {
+            down.block(n, &stopped);
+            up.block(n, &stopped);
+            assert_eq!(down.aligned(), up.aligned());
+        }
+    }
+
+    #[test]
+    fn no_parameter_splits_a_block() {
+        // A call that is only part of a host block can't line up with the
+        // leader while stopped (see `crate::clock`).
+        for info in TruceAnalyzerParams::param_infos_static() {
+            assert!(
+                !info.flags.contains(ParamFlags::CHUNKED),
+                "{} is chunked",
+                info.name
+            );
+        }
     }
 
     #[test]
