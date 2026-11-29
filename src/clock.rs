@@ -26,7 +26,9 @@
 //!
 //! Followers know only the leader's id, so a leader that goes away leaves
 //! nothing dangling: its slot is released and reads as [`Followed::Nothing`],
-//! and the next instance to process takes over.
+//! and the next instance to process takes over. Its grid can be up to a
+//! block off the old leader's, so every follower locks onto the new leader
+//! afresh rather than keeping a grid it would now read as in step.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -156,10 +158,6 @@ impl Default for Clocks {
 /// its followers isn't mistaken for a stopped one.
 pub const LEADER_STALL_SAMPLES: u64 = 16 * crate::core::HOP_SIZE;
 
-/// The largest leader advance between two readings taken as one block of
-/// its (more is a jump: a new leader, or one that re-phased).
-const MAX_BLOCK: u64 = 1 << 16;
-
 /// Leader readings a proposed re-phase waits for a second reading that
 /// agrees with it, before it is dropped as a one-off.
 const CONFIRM_WITHIN: u8 = 8;
@@ -172,15 +170,15 @@ pub struct HopClock {
     pub pos: u64,
     /// Added (wrapping) to `pos` to land on the shared grid.
     pub offset: u64,
-    /// Whether `offset` has been set from a leader or the timeline yet.
+    /// Whether `offset` has been set from the current leader or the
+    /// timeline yet.
     locked: bool,
+    /// The leader `offset` was locked to (0 for none), to lock afresh when
+    /// the lead passes on.
+    following: u32,
     /// The leader's clock when last read, to tell a leader that is running
     /// from one that has stopped processing.
     last_source: Option<u64>,
-    /// How far the leader's clock last moved between two readings: about
-    /// its block (or several, if this instance reads less often), so how
-    /// stale a reading of it can be.
-    leader_block: u64,
     /// Samples processed since the leader's clock last moved.
     pub stalled: u64,
     /// A re-phase one reading asked for, with the readings left for
@@ -198,6 +196,13 @@ impl HopClock {
     /// its transport plays (else `None`).
     pub fn sync(&mut self, clocks: &Clocks, me: u32, n: u64, timeline: Option<i64>) {
         let leader = clocks.leader();
+        if leader != self.following {
+            // A new leader: its grid can be up to a block off the last one's.
+            self.following = leader;
+            self.locked = false;
+            self.last_source = None;
+            self.pending = None;
+        }
         let source = if leader == me {
             Followed::Nothing
         } else {
@@ -225,9 +230,9 @@ impl HopClock {
         self.follow(source, n);
         if source == Followed::Nothing || self.stalled >= LEADER_STALL_SAMPLES {
             // Gone, or stopped processing: lead from here. This instance is
-            // within a block or two of the old leader's grid (it may have
-            // locked a block late, and the others may have too), so the
-            // grid moves by at most that, not a hop.
+            // within a block of the old leader's grid (it may have locked a
+            // block late), so the grid moves by at most that, not a hop; the
+            // others lock onto this instance afresh.
             clocks.take_lead(leader, me);
         }
     }
@@ -237,20 +242,24 @@ impl HopClock {
     /// The target assumes the leader has already processed this host
     /// cycle and that this call is the whole cycle's block, so the
     /// leader's clock reads the aligned position at the end of this call.
-    /// A reading is in step with the current grid when it lands exactly
-    /// there (the leader ran first), or exactly one block short of it (the
-    /// leader runs after this instance and reads a block behind). Any other
-    /// reading proposes a re-phase onto its target, taken only when a
-    /// second reading within the next few proposes the same target. A
-    /// genuine change of grid (a new leader, a leader that re-phased, or an
-    /// instance that locked a block late and now sees the leader run first)
-    /// proposes the same target on every such reading, while a call that
-    /// isn't a whole block (a block split at a transport event) proposes
-    /// one that the next whole block doesn't repeat, so it can't move the
-    /// grid. Under varying host order an instance that locked a block late
-    /// therefore moves onto the leader's grid; one the host always runs
-    /// before the leader stays a block late (the timeline makes it exact
-    /// while playing).
+    /// That is exact when the leader ran first. When it runs after this
+    /// instance it reads one block (this cycle's, so `n`) short of that.
+    /// So a reading is in step with the current grid when it lands
+    /// anywhere from exactly on it to `n` short of it: an instance the host
+    /// runs before the leader holds whatever lateness it locked with, up to
+    /// a block, even when the host varies its block size from call to call
+    /// (which moves where such readings land).
+    ///
+    /// Any other reading proposes a re-phase onto its target, taken only
+    /// when a second reading within the next few proposes the same target.
+    /// A genuine change (an instance that locked late and now sees the
+    /// leader run first, or one later than this cycle's block) proposes
+    /// the same target on every such reading, while a call that isn't a
+    /// whole block (a block split at a transport event) proposes one that
+    /// the next whole block doesn't repeat, so it can't move the grid.
+    /// Under varying host order an instance that locked late moves onto the
+    /// leader's grid; one the host always runs before the leader stays late
+    /// by at most a block (the timeline makes it exact while playing).
     pub fn follow(&mut self, source: Followed, n: u64) {
         let Followed::Clock(src) = source else {
             self.last_source = None;
@@ -263,12 +272,6 @@ impl HopClock {
             self.stalled = self.stalled.saturating_add(n);
             return;
         }
-        if let Some(prev) = self.last_source {
-            let advance = src.wrapping_sub(prev);
-            if advance > 0 && advance <= MAX_BLOCK {
-                self.leader_block = advance;
-            }
-        }
         self.last_source = Some(src);
         self.stalled = 0;
         let target = src.wrapping_sub(self.pos.wrapping_add(n));
@@ -277,8 +280,7 @@ impl HopClock {
             self.locked = true;
             return;
         }
-        let behind = self.offset.wrapping_sub(target);
-        if behind == 0 || behind == n || behind == self.leader_block {
+        if self.offset.wrapping_sub(target) <= n {
             // In step; a proposal still waiting keeps waiting.
             if let Some((t, left)) = self.pending {
                 self.pending = (left > 1).then(|| (t, left - 1));
@@ -493,7 +495,7 @@ mod tests {
             let mut rng = Lcg(seed);
             let n = 1024;
             let mut at = 0;
-            for _ in 0..(rng.next() % 40) {
+            for _ in 0..=(rng.next() % 40) {
                 l.call(&clocks, at, n, None);
                 at += n;
             }
@@ -577,7 +579,7 @@ mod tests {
             let mut rng = Lcg(seed);
             let n = 1024;
             let mut at = 0;
-            for _ in 0..(rng.next() % 40) {
+            for _ in 0..=(rng.next() % 40) {
                 l.call(&clocks, at, n, None);
                 at += n;
             }
@@ -602,6 +604,110 @@ mod tests {
             }
             assert_eq!(f.lag_behind(&l), Some(0), "seed {seed}");
         }
+    }
+
+    #[test]
+    fn varying_block_sizes_do_not_move_the_grid() {
+        // A host that varies its block size from call to call (eight
+        // sizes, 64 to 1024 here): run before the leader, a follower holds the lateness it
+        // locked with (it can only shrink, when a shorter block keeps
+        // reading ahead of it); run after, it stays on the leader's grid;
+        // in a varying order it ends on it.
+        for (order, seeds) in [
+            ("follower first", 0u64),
+            ("leader first", 1),
+            ("varying", 2),
+        ] {
+            for seed in 1..=20u64 {
+                let clocks = Box::new(Clocks::new());
+                let (mut l, mut f) = (Inst::new(&clocks, 1), Inst::new(&clocks, 2));
+                let mut rng = Lcg(seed * 3 + seeds);
+                let mut at = 0;
+                // The leader was inserted first (an odd count, so the
+                // follower's own count is out of phase with it).
+                for _ in 0..(5 + seed) {
+                    l.call(&clocks, at, 333, None);
+                    at += 333;
+                }
+                let (mut rephases, mut last_offset, mut last_lag) = (0, None, None);
+                for k in 0..2000 {
+                    // Hosts that vary the size reuse a handful of them.
+                    let n = [64, 128, 192, 256, 384, 512, 768, 1024][(rng.next() % 8) as usize];
+                    let leader_first = match order {
+                        "follower first" => false,
+                        "leader first" => true,
+                        _ => rng.next().is_multiple_of(2),
+                    };
+                    if leader_first {
+                        l.call(&clocks, at, n, None);
+                        f.call(&clocks, at, n, None);
+                    } else {
+                        f.call(&clocks, at, n, None);
+                        l.call(&clocks, at, n, None);
+                    }
+                    at += n;
+                    if k < 20 {
+                        continue;
+                    }
+                    if last_offset.is_some_and(|o| o != f.clock.offset) {
+                        rephases += 1;
+                    }
+                    last_offset = Some(f.clock.offset);
+                    if let Some(lag) = f.lag_behind(&l) {
+                        assert!((0..=1024).contains(&lag), "{order}, seed {seed}: lag {lag}");
+                        if order == "follower first" {
+                            assert!(
+                                last_lag.is_none_or(|last| lag <= last),
+                                "{order}, seed {seed}: lag grew to {lag}"
+                            );
+                        }
+                        last_lag = Some(lag);
+                    }
+                }
+                assert_eq!(clocks.leader(), l.id);
+                assert!(rephases <= 5, "{order}, seed {seed}: {rephases} re-phases");
+                if order != "follower first" {
+                    assert_eq!(f.lag_behind(&l), Some(0), "{order}, seed {seed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_leader_is_locked_onto_afresh() {
+        // Upstream, leader and downstream, processed in that order. The
+        // upstream instance is a block late; downstream is on the leader's
+        // grid. The leader is deleted, upstream takes over, and downstream
+        // (now run after its leader) lines up with it exactly, as a fresh
+        // instance there would, instead of staying a block early.
+        let clocks = Box::new(Clocks::new());
+        let mut l = Inst::new(&clocks, 1);
+        let n = 512;
+        let mut at = 0;
+        for _ in 0..7 {
+            l.call(&clocks, at, n, None);
+            at += n;
+        }
+        let (mut up, mut down) = (Inst::new(&clocks, 2), Inst::new(&clocks, 3));
+        for _ in 0..50 {
+            up.call(&clocks, at, n, None);
+            l.call(&clocks, at, n, None);
+            down.call(&clocks, at, n, None);
+            at += n;
+        }
+        assert_eq!(up.lag_behind(&l), Some(512));
+        assert_eq!(down.lag_behind(&l), Some(0));
+        clocks.release(l.id);
+        let mut fresh = Inst::new(&clocks, 4);
+        for _ in 0..50 {
+            up.call(&clocks, at, n, None);
+            down.call(&clocks, at, n, None);
+            fresh.call(&clocks, at, n, None);
+            at += n;
+        }
+        assert_eq!(clocks.leader(), up.id);
+        assert_eq!(down.lag_behind(&up), Some(0));
+        assert_eq!(fresh.lag_behind(&up), Some(0));
     }
 
     #[test]
