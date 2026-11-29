@@ -8,13 +8,31 @@
 #
 # Requires: gh, cargo, and an authenticated GitHub CLI session. The
 # script installs / upgrades cargo-truce from crates.io to a version
-# matching the `truce` requirement in Cargo.toml. Notarization runs
-# automatically when a `TRUCE_NOTARY` keychain profile is configured
-# (see `xcrun notarytool store-credentials`); without it, the build
-# falls back to `--no-notarize` and produces an installer that is
-# signed but not notarized.
+# matching the `truce` requirement in Cargo.toml.
+#
+# Usage: scripts/release-macos.sh [--no-notarize]
+#
+# The installer is notarized through the `TRUCE_NOTARY` keychain profile
+# (`xcrun notarytool store-credentials`). If that profile can't reach
+# the notary service the release stops, showing Apple's error (an
+# expired developer agreement answers 403): an unnotarized installer is
+# rejected by Gatekeeper, so shipping one takes an explicit
+# --no-notarize. Before anything is uploaded the built .pkg is checked:
+# signed with a Developer ID Installer certificate and, unless
+# --no-notarize, notarized with the ticket stapled.
 
 set -euo pipefail
+
+notarize=1
+for arg in "$@"; do
+    case "$arg" in
+        --no-notarize) notarize=0 ;;
+        *)
+            echo "usage: scripts/release-macos.sh [--no-notarize]" >&2
+            exit 2
+            ;;
+    esac
+done
 
 cd "$(git rev-parse --show-toplevel)"
 
@@ -56,6 +74,18 @@ if ! command -v gh >/dev/null; then
 fi
 gh auth status >/dev/null
 
+notary_profile="TRUCE_NOTARY"
+if (( notarize )); then
+    echo "==> checking the $notary_profile notary profile"
+    if ! notary_out=$(xcrun notarytool history --keychain-profile "$notary_profile" 2>&1); then
+        echo "the $notary_profile notary profile can't reach the notary service:" >&2
+        echo "$notary_out" | head -3 >&2
+        echo "fix it (e.g. accept the pending agreement at developer.apple.com/account)," >&2
+        echo "or pass --no-notarize to release an installer Gatekeeper will reject" >&2
+        exit 1
+    fi
+fi
+
 # --- tag + push ----------------------------------------------------------
 
 if git rev-parse "refs/tags/$release_tag" >/dev/null 2>&1; then
@@ -89,11 +119,11 @@ rm -f target/dist/*.pkg
 # AU v3 / AAX stay outside the release pipeline until their
 # signing setups are added.
 formats="clap,vst3,au2,standalone"
-if xcrun notarytool history --keychain-profile "TRUCE_NOTARY" >/dev/null 2>&1; then
+if (( notarize )); then
     echo "==> packaging with notarization (formats: $formats)"
     cargo truce package --formats "$formats"
 else
-    echo "==> packaging without notarization (no TRUCE_NOTARY keychain profile; formats: $formats)"
+    echo "==> packaging WITHOUT notarization (--no-notarize; formats: $formats)"
     cargo truce package --no-notarize --formats "$formats"
 fi
 
@@ -103,6 +133,35 @@ if [[ -z "${pkg_path:-}" ]]; then
     exit 1
 fi
 echo "==> built $pkg_path"
+
+# --- check the installer before it's published ---------------------------
+
+echo "==> checking the installer's signature"
+signature=$(pkgutil --check-signature "$pkg_path" 2>&1 || true)
+if ! grep -q 'signed by a developer certificate issued by Apple for distribution' <<< "$signature" \
+    || ! grep -q 'Developer ID Installer:' <<< "$signature"; then
+    echo "$pkg_path isn't signed with a Developer ID Installer certificate:" >&2
+    echo "$signature" | head -6 >&2
+    echo "set the installer signing identity in .cargo/config.toml and re-run" >&2
+    exit 1
+fi
+grep -m1 'Developer ID Installer:' <<< "$signature" | sed 's/^ */    /'
+
+if (( notarize )); then
+    echo "==> checking notarization"
+    if ! xcrun stapler validate "$pkg_path" >/dev/null 2>&1; then
+        echo "$pkg_path has no notarization ticket stapled" >&2
+        exit 1
+    fi
+    if ! gatekeeper=$(spctl --assess --type install -vv "$pkg_path" 2>&1); then
+        echo "Gatekeeper rejects $pkg_path:" >&2
+        echo "$gatekeeper" >&2
+        exit 1
+    fi
+    grep -m1 '^source=' <<< "$gatekeeper" | sed 's/^/    /'
+else
+    echo "==> not notarized (--no-notarize): Gatekeeper will reject this installer"
+fi
 
 # --- create or update release --------------------------------------------
 
