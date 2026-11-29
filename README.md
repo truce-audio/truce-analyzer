@@ -21,6 +21,8 @@ Three view modes:
 
 You can also select multiple sources to compare against several points in your chain at once.
 
+Instances in the same host process analyse the same windows of audio while the transport plays, so the diff compares like with like. While it's stopped (live input, playing an instrument), an instance the host processes before the one it lines up with can analyse windows up to one host buffer later; with small buffers that's a few milliseconds. A source in another process (a host that sandboxes each plug-in in its own process, or runs it bridged or out of process) still works, but its analysis windows can be up to one hop (~46 ms at 44.1 kHz) off yours, so on fast-moving material the diff shows small boosts and cuts that aren't really there. On steady material (noise, sustained tones) it reads true.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.
