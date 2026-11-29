@@ -16,6 +16,13 @@ pub trait SpectrumSource: Send + Sync {
     fn center_freqs_slice(&self) -> &[f32];
     fn read_all(&self, out: &mut [f32]);
     fn read_all_b(&self, out: &mut [f32]);
+    /// Read the primary bins with the hop tag of the frame they hold:
+    /// `Some(0)` for a torn or not-yet-tagged frame, `None` for a source
+    /// that doesn't tag its frames (shared memory from another process).
+    fn read_frame(&self, out: &mut [f32]) -> Option<u32> {
+        self.read_all(out);
+        None
+    }
     fn mode(&self) -> u8;
     fn version(&self) -> u32;
     fn is_both(&self) -> bool;
@@ -37,6 +44,9 @@ impl SpectrumSource for SpectrumData {
     }
     fn read_all_b(&self, out: &mut [f32]) {
         self.read_all_b(out);
+    }
+    fn read_frame(&self, out: &mut [f32]) -> Option<u32> {
+        Some(self.read_frame(out))
     }
     fn mode(&self) -> u8 {
         self.mode()

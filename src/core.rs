@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering, fence};
 use std::sync::{Arc, mpsc};
 
 use rustfft::num_complex::Complex;
@@ -23,7 +23,46 @@ pub const FREQ_MAX: f32 = 20_000.0;
 
 const SMOOTH_UP: f32 = 0.9;
 const SMOOTH_DOWN: f32 = 0.9;
-const HOP_SIZE: usize = 2048;
+/// Samples between CQT frames. A power of two, so the hop grid stays
+/// consistent when the wrapping analysis clock overflows.
+pub const HOP_SIZE: u64 = 2048;
+/// Hop tags count hops modulo 2^24 (plus one, so 0 can mean "no
+/// boundary"); every tag is then an integer an `f32` holds exactly.
+const HOP_TAG_MASK: u64 = 0xFF_FFFF;
+
+/// The hop tag for a sample whose aligned clock position is `pos`, or 0
+/// when that sample does not close a hop.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "masked to 24 bits before the cast"
+)]
+pub fn hop_tag(pos: u64) -> u32 {
+    if pos.is_multiple_of(HOP_SIZE) {
+        ((pos / HOP_SIZE) & HOP_TAG_MASK) as u32 + 1
+    } else {
+        0
+    }
+}
+
+/// A hop tag as a tap sample. Tags are at most 2^24, which `f32`
+/// represents exactly.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "hop tags are at most 2^24, exact in f32"
+)]
+pub fn hop_tag_to_sample(tag: u32) -> f32 {
+    tag as f32
+}
+
+/// The hop tag a tap sample carries; the inverse of [`hop_tag_to_sample`].
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the sample is a non-negative integer of at most 2^24 written by hop_tag_to_sample"
+)]
+pub fn hop_tag_from_sample(sample: f32) -> u32 {
+    if sample >= 1.0 { sample as u32 } else { 0 }
+}
 const KERNEL_SPARSITY_THRESHOLD: f32 = 0.001;
 
 // ---------------------------------------------------------------------------
@@ -75,6 +114,15 @@ pub struct SpectrumData {
     mode: AtomicU8,
     version: AtomicU32,
     has_remotes: AtomicBool,
+    /// Hop tag of the frame in `bins_a`, so frames of the same hop can be
+    /// paired across instances.
+    frame: AtomicU32,
+    /// Sequence lock over `bins_a` and `frame`: odd while a frame is being
+    /// written, bumped twice per frame. A reader that sees the same even
+    /// value before and after knows it read one whole frame. (The tag
+    /// alone can't tell: a frame torn between two writes of the same tag,
+    /// or of a tag that repeats after the clock re-phases, reads as whole.)
+    seq: AtomicU32,
 }
 
 fn make_bins(n: usize) -> Box<[AtomicU32]> {
@@ -95,7 +143,73 @@ impl SpectrumData {
             mode: AtomicU8::new(MODE_SUM),
             version: AtomicU32::new(0),
             has_remotes: AtomicBool::new(false),
+            frame: AtomicU32::new(0),
+            seq: AtomicU32::new(0),
         }
+    }
+
+    /// Read `bins_a` together with the hop tag of the frame it holds.
+    /// Returns 0 when the frame was written while being read (or nothing
+    /// tagged has been written yet), so the bins can't be trusted to
+    /// belong to a single hop.
+    pub fn read_frame(&self, out: &mut [f32]) -> u32 {
+        let before = self.seq.load(Ordering::Acquire);
+        let tag = self.frame.load(Ordering::Relaxed);
+        self.read_all(out);
+        fence(Ordering::Acquire);
+        let after = self.seq.load(Ordering::Relaxed);
+        if before == after && before.is_multiple_of(2) {
+            tag
+        } else {
+            0
+        }
+    }
+
+    /// Mark the frame in `bins_a` as being rewritten. Pair with
+    /// [`Self::end_frame`] around the bin writes; one writer (the worker).
+    fn begin_frame(&self) {
+        self.seq.fetch_add(1, Ordering::Relaxed);
+        fence(Ordering::Release);
+    }
+
+    fn end_frame(&self, tag: u32) {
+        self.frame.store(tag, Ordering::Relaxed);
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// The hop tag of the frame in `bins_a`.
+    #[cfg(test)]
+    pub fn frame(&self) -> u32 {
+        self.frame.load(Ordering::Acquire)
+    }
+
+    /// Tag bins written by hand with `write_bin` as hop `tag`.
+    #[cfg(test)]
+    pub fn set_frame(&self, tag: u32) {
+        self.begin_frame();
+        self.end_frame(tag);
+    }
+
+    /// Write a whole frame of `db` tagged `tag`, as the worker does.
+    #[cfg(test)]
+    pub fn write_frame(&self, bins: &[f32], tag: u32) {
+        self.begin_frame();
+        for (q, &db) in bins.iter().enumerate() {
+            self.write_bin(q, db);
+        }
+        self.end_frame(tag);
+    }
+
+    /// Start a frame and leave it half written, as a reader racing the
+    /// worker would find it.
+    #[cfg(test)]
+    pub fn begin_frame_for_test(&self) {
+        self.begin_frame();
+    }
+
+    #[cfg(test)]
+    pub fn end_frame_for_test(&self, tag: u32) {
+        self.end_frame(tag);
     }
 
     pub fn num_bins(&self) -> usize {
@@ -318,7 +432,11 @@ pub struct AnalyzerCore {
     ring_left: Vec<f32>,
     ring_right: Vec<f32>,
     ring_pos: usize,
-    hop_counter: usize,
+    /// Samples pushed since the ring was last cleared, up to `HOP_SIZE`.
+    /// Hops are skipped until a whole hop of fresh audio is in, so the
+    /// first frame after a reset isn't a window of mostly cleared ring
+    /// (which dragged the smoothed display down for a frame).
+    since_reset: u64,
     smoothed_a: Vec<f32>,
     smoothed_b: Vec<f32>,
     shmem_writer: Option<SharedMemoryWriter>,
@@ -337,7 +455,7 @@ impl AnalyzerCore {
             ring_left: Vec::new(),
             ring_right: Vec::new(),
             ring_pos: 0,
-            hop_counter: 0,
+            since_reset: 0,
             smoothed_a: vec![DB_FLOOR; num_bins],
             smoothed_b: vec![DB_FLOOR; num_bins],
             shmem_writer: None,
@@ -387,7 +505,7 @@ impl AnalyzerCore {
         }
 
         self.ring_pos = 0;
-        self.hop_counter = 0;
+        self.since_reset = 0;
     }
 
     /// Block until background kernel generation completes (for tests).
@@ -401,7 +519,12 @@ impl AnalyzerCore {
         }
     }
 
-    pub fn process_stereo(&mut self, left: f32, right: f32) {
+    /// Push one stereo frame. `hop` is the hop tag the audio thread
+    /// attached to this frame: non-zero when it closes a hop, which runs a
+    /// CQT over the window ending here. The audio thread places the
+    /// boundaries on its (possibly source-aligned) clock, so instances
+    /// analysing the same signal analyse the same windows.
+    pub fn process_frame(&mut self, left: f32, right: f32, hop: u32) {
         if self.fft_size == 0 {
             return;
         }
@@ -409,15 +532,14 @@ impl AnalyzerCore {
         self.ring_left[self.ring_pos] = left;
         self.ring_right[self.ring_pos] = right;
         self.ring_pos = (self.ring_pos + 1) % self.fft_size;
-        self.hop_counter += 1;
+        self.since_reset = (self.since_reset + 1).min(HOP_SIZE);
 
-        if self.hop_counter >= HOP_SIZE {
-            self.hop_counter = 0;
-            self.run_cqt();
+        if hop != 0 && self.since_reset >= HOP_SIZE {
+            self.run_cqt(hop);
         }
     }
 
-    fn run_cqt(&mut self) {
+    fn run_cqt(&mut self, hop: u32) {
         // Pick up kernels from background thread if ready
         if let Some(rx) = &self.kernel_rx {
             match rx.try_recv() {
@@ -458,9 +580,11 @@ impl AnalyzerCore {
             &mut self.smoothed_a,
             self.fft_size,
         );
+        self.spectrum.begin_frame();
         for (q, &db) in self.smoothed_a.iter().enumerate() {
             self.spectrum.write_bin(q, db);
         }
+        self.spectrum.end_frame(hop);
 
         // Both mode: also analyse the right channel
         if mode == MODE_BOTH {
@@ -530,5 +654,95 @@ pub fn format_freq(freq: f32) -> String {
         format!("{}k", (freq / 1000.0) as u32)
     } else {
         format!("{}", freq as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+
+    #[test]
+    fn a_frame_torn_between_two_writes_of_the_same_hop_is_not_read_as_whole() {
+        // The worker rewrites frames all tagged the same hop (a tag can
+        // repeat: a looping transport, a re-phased clock); the reader must
+        // still never take a mix of two frames for one.
+        let spectrum = Arc::new(SpectrumData::new(cqt_center_frequencies()));
+        let n = spectrum.num_bins();
+        let done = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (spectrum, done) = (spectrum.clone(), done.clone());
+            std::thread::spawn(move || {
+                let (ones, twos) = (vec![1.0; n], vec![2.0; n]);
+                for k in 0..20_000u32 {
+                    spectrum.write_frame(if k % 2 == 0 { &ones } else { &twos }, 5);
+                    // Gaps of varying length, so reads land both inside
+                    // a write and between two.
+                    for _ in 0..(k.wrapping_mul(2_654_435_761) >> 22) {
+                        std::hint::spin_loop();
+                    }
+                }
+                done.store(true, Ordering::Release);
+            })
+        };
+        let mut out = vec![0.0; n];
+        let (mut whole, mut torn) = (0u64, 0u64);
+        while !done.load(Ordering::Acquire) {
+            if spectrum.read_frame(&mut out) == 0 {
+                torn += 1;
+                continue;
+            }
+            whole += 1;
+            assert!(
+                out.iter().all(|v| v.to_bits() == out[0].to_bits()),
+                "a torn frame read as whole after {whole} reads"
+            );
+        }
+        writer.join().unwrap();
+        assert!(whole > 0, "no whole frame read ({torn} torn)");
+    }
+
+    #[test]
+    fn a_frame_being_written_reads_as_torn() {
+        let spectrum = SpectrumData::new(cqt_center_frequencies());
+        let mut out = vec![0.0; spectrum.num_bins()];
+        spectrum.write_frame(&vec![-20.0; spectrum.num_bins()], 9);
+        assert_eq!(spectrum.read_frame(&mut out), 9);
+        spectrum.begin_frame_for_test();
+        assert_eq!(spectrum.read_frame(&mut out), 0);
+        spectrum.end_frame_for_test(10);
+        assert_eq!(spectrum.read_frame(&mut out), 10);
+    }
+
+    #[test]
+    fn the_first_hop_after_a_reset_waits_for_a_whole_hop_of_audio() {
+        // A hop the clock closes just after a reset would analyse a window
+        // of mostly cleared ring and drag the display down for a frame.
+        let spectrum = Arc::new(SpectrumData::new(cqt_center_frequencies()));
+        let mut core = AnalyzerCore::new(spectrum.clone());
+        // A low rate keeps the FFT, and kernel generation, small.
+        core.reset(4_000.0);
+        core.wait_for_kernels();
+        let tone = |i: u64| if i % 64 < 32 { 0.5 } else { -0.5 };
+        for i in 0..4 * HOP_SIZE {
+            core.process_frame(tone(i), tone(i), hop_tag(i + 1));
+        }
+        let before = spectrum.version();
+        assert!(before > 0, "no frames before the reset");
+
+        core.reset(4_000.0);
+        // The clock's grid doesn't move on a reset: its next hop closes
+        // a few samples in.
+        let mut first = None;
+        for i in 0..2 * HOP_SIZE {
+            let at = i + 3 * HOP_SIZE + HOP_SIZE - 5;
+            core.process_frame(tone(i), tone(i), hop_tag(at + 1));
+            if first.is_none() && spectrum.version() != before {
+                first = Some(i + 1);
+            }
+        }
+        let first = first.expect("no frame after the reset");
+        assert!(first >= HOP_SIZE, "a frame {first} samples after the reset");
     }
 }
