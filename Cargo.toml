@@ -12,13 +12,11 @@ path = "src/main.rs"
 required-features = ["standalone"]
 
 [features]
-# Defaults pin the no-signing-required formats so `cargo truce
-# install` (and CI without secrets) work without any developer-
-# credential setup. `au` (AU v3 install path) needs a Developer
-# ID Application identity with a real team ID; `aax` needs PACE /
-# iLok signing + the AAX SDK. Both are opt-in per command
-# (`--au2` for AU v2 only, `--au3`, `--aax`) or per build
-# (enable the feature explicitly).
+# Every format the plugin ships. A plain `cargo truce install` builds
+# them all; pick formats per command instead (`--clap`, `--au2`,
+# `--au3`, ...) where a setup lacks one's prerequisites: AU v3 needs a
+# Developer ID Application identity with a real team ID, AAX needs
+# PACE / iLok signing and the AAX SDK.
 default = ["clap", "vst3", "lv2", "aax", "au", "standalone"]
 # Per-format features propagate to `truce/<format>` so the meta
 # crate's macro expansion + prelude re-exports gate correctly.

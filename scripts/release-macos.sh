@@ -113,12 +113,12 @@ cargo install cargo-truce --version "^$truce_version" --locked --force
 mkdir -p target/dist
 rm -f target/dist/*.pkg
 
-# `--formats` enumerates the release targets explicitly so AU v2
-# gets built even though `au` is intentionally out of
-# `[features].default` (keeping AU v3 out of unflagged installs).
-# AU v3 / AAX stay outside the release pipeline until their
-# signing setups are added.
-formats="clap,vst3,au2,standalone"
+# `--formats` lists the release targets explicitly. AU v3's container is
+# the standalone app - `Truce Analyzer.app` with the extension inside -
+# so it ships the standalone too (cargo truce drops a separate
+# `standalone` when `au3` is present). AAX stays out until PACE / iLok
+# signing is set up; LV2 isn't packaged for macOS.
+formats="clap,vst3,au2,au3"
 if (( notarize )); then
     echo "==> packaging with notarization (formats: $formats)"
     cargo truce package --formats "$formats"
