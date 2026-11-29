@@ -73,9 +73,9 @@ rm -f target/dist/*.exe
 
 # Windows release targets — `--formats` is set explicitly to match
 # what the macOS pipeline ships (no AU on Windows; AAX out until
-# its signing path is wired in).
+# its signing path is wired in). The crate has no `vst2` feature.
 echo "==> packaging via cargo.exe"
-cargo.exe truce package --formats clap,vst3,vst2,standalone
+cargo.exe truce package --formats clap,vst3,standalone
 
 exe_path=$(ls -1 target/dist/*.exe 2>/dev/null | head -1)
 if [[ -z "${exe_path:-}" ]]; then
