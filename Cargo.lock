@@ -143,9 +143,9 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "baseview-truce"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fb4cbfd2de5ff4ca35d9f59fc16019c3d3b5b1b429bf5af75eb14c4f26fb1c6"
+checksum = "6a735e58c981df71c8b960cf944d46d691db12161a72d952bcd003bb23abec17"
 dependencies = [
  "keyboard-types",
  "nix",
@@ -2067,9 +2067,9 @@ dependencies = [
 
 [[package]]
 name = "truce"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c0c007fc390370c17fb41324e6c8e022f1143375837d916ffd63196c0731d2f"
+checksum = "685633ee5ef730874159c59e44f7095908937df5b176f3d4a7e3661cbc13cec5"
 dependencies = [
  "truce-clap",
  "truce-core",
@@ -2083,9 +2083,9 @@ dependencies = [
 
 [[package]]
 name = "truce-aax"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5f6bed300117f2b081eb15ec145fcabc43c45dcd82aaf75919f7d9afe6b6f02"
+checksum = "4e5ad2d7c20b06594e7e1e9cd1845e9af74be0c2f02b684b27ce60695df4d837"
 dependencies = [
  "crossbeam-queue",
  "truce-aax-bridge",
@@ -2095,15 +2095,14 @@ dependencies = [
 
 [[package]]
 name = "truce-aax-bridge"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02acc9310fae7511f5cc2025359a2431611b90d350c3504b1e222a40772a6019"
+checksum = "e8ac7bcc19ae0025a7cc28f74fbf407ec3ab3f8e8684c34c56eb349730cc6e4e"
 
 [[package]]
 name = "truce-analyzer"
 version = "7.0.0"
 dependencies = [
- "clap-sys",
  "egui",
  "libc",
  "rustfft",
@@ -2124,9 +2123,9 @@ dependencies = [
 
 [[package]]
 name = "truce-au"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb6360736cb9f465e1e0973a8d4ffc86058602ef2c8f26071e24a6ec8356bd4e"
+checksum = "96acd29e6b2e443cf4efab5cd915a4638cdbf54f8bf6e9cc45d35093df52b73f"
 dependencies = [
  "cc",
  "crossbeam-queue",
@@ -2137,9 +2136,9 @@ dependencies = [
 
 [[package]]
 name = "truce-build"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c314bc5c777ffb29efb8c8e7df3d484a18f2c07b3ff12251275d54675f581142"
+checksum = "dea6c9b599cd9ab30fca0b8dc0311d3cef302d7e86962fe45e079de2ac6387fa"
 dependencies = [
  "base64",
  "serde",
@@ -2150,9 +2149,9 @@ dependencies = [
 
 [[package]]
 name = "truce-clap"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d60fe20180e76bb8c2381b456d5cea6a0b2e41b1ffa3198cec504de6e295577"
+checksum = "2ffe6c8c583cdc1212614cb25a4bb90b915133dc67b17236cabc5190ddff8b1a"
 dependencies = [
  "clap-sys",
  "crossbeam-queue",
@@ -2163,9 +2162,9 @@ dependencies = [
 
 [[package]]
 name = "truce-core"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90b5ade1efd5fe202d323eeace9271c9fe441eb35a73fc9cf78dd6cfbf92bd11"
+checksum = "7ba39bf51e49e4b1c8a22f25540df75f69560a1d85abfa1ac7e7323855cfa954"
 dependencies = [
  "backtrace",
  "crossbeam-queue",
@@ -2177,9 +2176,9 @@ dependencies = [
 
 [[package]]
 name = "truce-cpu"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d782299a154a120d320029edacf780847c7fc4d92679910e9a37a8f5d32f8b6"
+checksum = "fb721b44d098d794f57aa7dd7993ccae83f982f135db322bea7bcc199bb8c8a5"
 dependencies = [
  "tiny-skia",
  "truce-core",
@@ -2189,9 +2188,9 @@ dependencies = [
 
 [[package]]
 name = "truce-derive"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "383c83943ec722efc76856079b5181fdb091a42f7c6c18f284c5e2e652fb9c5c"
+checksum = "9912331f9f2fb788eba859816eceecf263c0908c7b6cfe10bd46676bbbf0a75d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2214,9 +2213,9 @@ dependencies = [
 
 [[package]]
 name = "truce-egui"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44828144daad099c647d95c017d86c65f6b36040b1792bdf2a4d3a65faabf980"
+checksum = "a6b492c668218608bb17f958b5c0ceb4f9ec457e47840015ca2d4c48b96fb4ad"
 dependencies = [
  "baseview-truce",
  "egui",
@@ -2237,9 +2236,9 @@ dependencies = [
 
 [[package]]
 name = "truce-font"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfdc0f9760a88a4326616fc7a40f25c08a6e3aa813397efa7a5bcf3adcfa12f5"
+checksum = "a59e1a46cd95a9b445b0ff5c1e1257ebebc7f086b4121d956c6cbeea9fbe6e24"
 dependencies = [
  "skrifa 0.43.2",
  "tiny-skia",
@@ -2247,9 +2246,9 @@ dependencies = [
 
 [[package]]
 name = "truce-gpu"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fcd39faea9e0199d62075369e84850542d1b2d6a4e5965b89e4eb4383e74c10"
+checksum = "e7ec374a30991b13436ad831d94b4ba5aa4f7229fe20c4b5f58271b4275a796a"
 dependencies = [
  "baseview-truce",
  "bytemuck",
@@ -2266,9 +2265,9 @@ dependencies = [
 
 [[package]]
 name = "truce-gui"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fb49b5ba3b7ca0b24de5db9cf54484d3d78bee9fe310f905f0319fa962ee311"
+checksum = "3e108ff79240f43292e58d161bb57c2e8882e9b1d6d86977fa88cb81212b999c"
 dependencies = [
  "baseview-truce",
  "log",
@@ -2291,9 +2290,9 @@ dependencies = [
 
 [[package]]
 name = "truce-gui-types"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "929642b1f3b9f2a2538614cf8682939c5dcd2e68aef08c1f7f5092a905cacff2"
+checksum = "d3ff4181988b84ece39563e65ec59782db4cb0c429480698ea098c526b7dc3ce"
 dependencies = [
  "objc2",
  "truce-core",
@@ -2301,9 +2300,9 @@ dependencies = [
 
 [[package]]
 name = "truce-gui-utils"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9b10126e432bb7aabdbfe6443a2412c816105552301629e707962fbf1a2f4a2"
+checksum = "f6f70db0ae2182ecf6297c6abb2b04e6bf2d59d49505933e47b0821034f76a12"
 dependencies = [
  "objc",
  "raw-window-handle 0.5.2",
@@ -2312,9 +2311,9 @@ dependencies = [
 
 [[package]]
 name = "truce-loader"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3cdc3143ea647ecf481e136294b3d70d03ebfca1aea7079ea833500114627782"
+checksum = "ba241d9f0ffdc8978f86434824bb0acb9f83c5c5008eb8b79a7ea23d9e9e5af9"
 dependencies = [
  "crc32fast",
  "libloading 0.9.0",
@@ -2341,18 +2340,18 @@ dependencies = [
 
 [[package]]
 name = "truce-params"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d92dac8a720e668f8560d73593888797fdc922f95ce470ce26159766bc5169a0"
+checksum = "143752922d9c89faaa58bb3a6cba75ea7ea90e6073efcbcf0c20af438a31f157"
 dependencies = [
  "bitflags 2.13.0",
 ]
 
 [[package]]
 name = "truce-plugin"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06cb6c6c2a913cb20611982467c0d4550d4ec5f5cbc08d049e013e5256bff8f9"
+checksum = "94cb49f4047477c4e18db657cd03edbb02ad711d0fb7ca5eb3e6148838d357ef"
 dependencies = [
  "truce-core",
  "truce-gui-types",
@@ -2361,15 +2360,15 @@ dependencies = [
 
 [[package]]
 name = "truce-shim-types"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "daa9ee639e4ab355454328459467f99deaab28ac67cfc83e08bb0902397f9f7b"
+checksum = "620492041281b33b398c8d25f41967315129893da527bed6e6a4547d7df2904e"
 
 [[package]]
 name = "truce-standalone"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32bd0634f5803f2c39134a82fe6b6ca56680de8babf05fa33e786df9a88610af"
+checksum = "649b04dd722bba3d8b62e2ac3c14396c8433365e32df92d0ba967bdd444d9339"
 dependencies = [
  "baseview-truce",
  "cpal",
@@ -2404,15 +2403,15 @@ dependencies = [
 
 [[package]]
 name = "truce-utils"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea97358b4a18bb13a2a8849922514742f63de0a6a19b475e494e86113b8f1d3e"
+checksum = "b96b8fa1a8746c64649866c91f94553f773e27df2c7dd9a4e1832ef63ae789ea"
 
 [[package]]
 name = "truce-vst3"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9eabb13eeca79046d0e526f46f877043ccaca497332f47200e16d04e261792e2"
+checksum = "23e574cbf9019fb71bf8097659d8f37777780b425f25395581bfb55ff15c043a"
 dependencies = [
  "cc",
  "crossbeam-queue",
