@@ -2101,7 +2101,7 @@ checksum = "e8ac7bcc19ae0025a7cc28f74fbf407ec3ab3f8e8684c34c56eb349730cc6e4e"
 
 [[package]]
 name = "truce-analyzer"
-version = "7.0.0"
+version = "7.0.2"
 dependencies = [
  "egui",
  "libc",
