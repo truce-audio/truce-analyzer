@@ -337,12 +337,15 @@ struct SparseKernel {
     clippy::cast_precision_loss,
     reason = "kernel time index n stays within the FFT window length"
 )]
+/// `None` when `cancel` was set part-way: the core that asked for these
+/// kernels is being dropped and only waits for this thread to finish.
 fn generate_kernels(
     center_freqs: &[f32],
     sample_rate: f64,
     fft_size: usize,
     fft: &Arc<dyn Fft<f32>>,
-) -> Vec<SparseKernel> {
+    cancel: &AtomicBool,
+) -> Option<Vec<SparseKernel>> {
     let q = q_factor();
     let pi2 = 2.0 * std::f64::consts::PI;
     let scratch_len = fft.get_inplace_scratch_len();
@@ -351,6 +354,9 @@ fn generate_kernels(
     center_freqs
         .iter()
         .map(|&freq| {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let window_len = sample_count_usize(q * sample_rate / f64::from(freq)).min(fft_size);
             let inv_n = 1.0 / window_len as f64;
 
@@ -379,7 +385,7 @@ fn generate_kernels(
                 .map(|(k, c)| (k, c.conj()))
                 .collect();
 
-            SparseKernel { entries }
+            Some(SparseKernel { entries })
         })
         .collect()
 }
@@ -428,6 +434,13 @@ pub struct AnalyzerCore {
     fft: Option<Arc<dyn Fft<f32>>>,
     kernels: Vec<SparseKernel>,
     kernel_rx: Option<mpsc::Receiver<KernelData>>,
+    /// Kernel-generation threads not yet known to have finished. They run
+    /// the plug-in's code, so dropping the core joins them: one still
+    /// running after the host unloads the plug-in crashes the host.
+    kernel_threads: Vec<std::thread::JoinHandle<()>>,
+    /// Tells running kernel-generation threads to stop early, so the join
+    /// on drop doesn't wait out a whole generation.
+    kernel_cancel: Arc<AtomicBool>,
     signal_buf: Vec<Complex<f32>>,
     ring_left: Vec<f32>,
     ring_right: Vec<f32>,
@@ -451,6 +464,8 @@ impl AnalyzerCore {
             fft: None,
             kernels: Vec::new(),
             kernel_rx: None,
+            kernel_threads: Vec::new(),
+            kernel_cancel: Arc::new(AtomicBool::new(false)),
             signal_buf: Vec::new(),
             ring_left: Vec::new(),
             ring_right: Vec::new(),
@@ -494,12 +509,17 @@ impl AnalyzerCore {
             self.kernel_rx = Some(rx);
             let spectrum = self.spectrum.clone();
             let fft_size = self.fft_size;
-            std::thread::spawn(move || {
+            let cancel = Arc::clone(&self.kernel_cancel);
+            self.kernel_threads.retain(|t| !t.is_finished());
+            self.kernel_threads.push(std::thread::spawn(move || {
                 let mut planner = FftPlanner::new();
                 let fft = planner.plan_fft_forward(fft_size);
-                let kernels = generate_kernels(&spectrum.center_freqs, sample_rate, fft_size, &fft);
-                let _ = tx.send(KernelData { kernels, fft });
-            });
+                if let Some(kernels) =
+                    generate_kernels(&spectrum.center_freqs, sample_rate, fft_size, &fft, &cancel)
+                {
+                    let _ = tx.send(KernelData { kernels, fft });
+                }
+            }));
             self.smoothed_a.fill(DB_FLOOR);
             self.smoothed_b.fill(DB_FLOOR);
         }
@@ -612,6 +632,15 @@ impl AnalyzerCore {
     }
 }
 
+impl Drop for AnalyzerCore {
+    fn drop(&mut self) {
+        self.kernel_cancel.store(true, Ordering::Relaxed);
+        for t in self.kernel_threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Coordinate mapping helpers
 // ---------------------------------------------------------------------------
@@ -701,6 +730,34 @@ mod tests {
         }
         writer.join().unwrap();
         assert!(whole > 0, "no whole frame read ({torn} torn)");
+    }
+
+    #[test]
+    fn kernel_generation_stops_when_cancelled() {
+        let freqs = cqt_center_frequencies();
+        let fft = FftPlanner::new().plan_fft_forward(1 << 12);
+        assert!(
+            generate_kernels(&freqs, 48_000.0, 1 << 12, &fft, &AtomicBool::new(true)).is_none()
+        );
+        let kernels = generate_kernels(&freqs, 48_000.0, 1 << 12, &fft, &AtomicBool::new(false));
+        assert_eq!(kernels.map(|k| k.len()), Some(freqs.len()));
+    }
+
+    #[test]
+    fn dropping_a_core_waits_for_its_kernel_thread() {
+        let mut core = AnalyzerCore::new(Arc::new(SpectrumData::new(cqt_center_frequencies())));
+        core.reset(48_000.0);
+        let cancel = Arc::clone(&core.kernel_cancel);
+        assert_eq!(core.kernel_threads.len(), 1);
+        drop(core);
+        // The drop asked the thread to stop and joined it: nothing of the
+        // core's runs after it is gone.
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(
+            Arc::strong_count(&cancel),
+            1,
+            "the kernel thread still holds its cancel flag"
+        );
     }
 
     #[test]
